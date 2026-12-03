@@ -150,6 +150,54 @@ def test_the_alert_text_names_time_problems_and_next_step() -> None:
     assert "controller_seen_s" not in body and "{" not in body
 
 
+def test_the_alert_lists_every_attempt_and_points_at_the_path() -> None:
+    """2026-12-02: the login page timed out on all four attempts while the
+    health check got through once.  The alert shows each attempt, says how
+    the request failed and points at the path to the server."""
+    lost = (None, None, "timeout")
+    trace: List[Dict[str, bool]] = []
+
+    problems = up.probe(
+        BASE, fetcher=Script([(lost, lost), (lost, _health()),
+                              (lost, lost), (lost, lost)]),
+        attempts=4, pause_s=0, sleep=lambda _s: None, trace=trace)
+    body = up.alert_body(problems, BASE, 4, trace=trace)
+
+    assert set(problems) == {"site"}
+    assert "20 秒超时" in problems["site"]
+    assert "登录页 ✗✗✗✗，后端健康检查 ✗✓✗✗" in body
+    assert "tunnel.jsonl" in body
+
+
+def test_a_fully_dead_site_gets_no_path_hint() -> None:
+    """Nothing answers on any attempt: the attempts are listed, but the
+    hint about an unstable path is not given."""
+    trace: List[Dict[str, bool]] = []
+
+    problems = up.probe(BASE, fetcher=Script([((502, None), (502, None))]),
+                        attempts=2, pause_s=0, sleep=lambda _s: None,
+                        trace=trace)
+    body = up.alert_body(problems, BASE, 2, trace=trace)
+
+    assert "登录页 ✗✗，后端健康检查 ✗✗" in body
+    assert "tunnel.jsonl" not in body
+
+
+def test_failures_are_named_by_kind() -> None:
+    """Timeout, DNS, TLS and connection failures are told apart; anything
+    else keeps the general wording."""
+    kinds = [up.failure_kind(e) for e in (
+        up.urllib.error.URLError(up.socket.timeout("timed out")),
+        up.urllib.error.URLError(up.socket.gaierror(-2, "no name")),
+        up.ssl.SSLError("handshake"),
+        ConnectionRefusedError(111, "refused"),
+        ValueError("odd"))]
+
+    assert kinds == ["timeout", "dns", "tls", "connection", ""]
+    assert up._http((None, None, "dns")) == "域名解析失败"
+    assert "没有响应" in up._http((None, None, ""))
+
+
 def test_main_writes_outputs_and_body(tmp_path: pathlib.Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     """The workflow reads state / title from GITHUB_OUTPUT and the body
     from a file; --fail-on-problem makes a pull-request run fail."""
@@ -158,7 +206,7 @@ def test_main_writes_outputs_and_body(tmp_path: pathlib.Path, monkeypatch) -> No
     monkeypatch.setattr(up, "fetch", lambda url: (503, None))
     monkeypatch.setattr(up.time, "sleep", lambda _s: None)
     monkeypatch.setattr(up, "probe",
-                        lambda base, attempts, pause_s: up.evaluate(
+                        lambda base, attempts, pause_s, **_k: up.evaluate(
                             up.fetch(base), up.fetch(base)))
 
     rc = up.main(["--base-url", BASE + "/", "--body-file", str(body),
