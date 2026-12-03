@@ -1,7 +1,8 @@
 """2026-11-21 outage: the self-heal timer starts killed containers again.
 
-Every host call (podman, the /proc files) is scripted, so the tests need
-no server, no containers and no network.
+Every host call (podman, systemctl, the /proc files, the tunnel watch's
+HTTP requests) is scripted, so the tests need no server, no containers and
+no network.
 
 Author: Xiangzhu Yan
 """
@@ -47,6 +48,27 @@ class FakeHost:
         self.start_fails: set = set()
         self.dead_pids: set = set()
         self.clock = NOW
+        self.public: Tuple[Optional[int], str] = (200, "{}")
+        self.gateway: Tuple[Optional[int], str] = (200, "ok")
+        self.metrics: Optional[Dict[str, int]] = {
+            "ha_connections": 4, "total_requests": 100, "request_errors": 0}
+
+    def fetch(self, url: str, timeout: float) -> Tuple[Optional[int], str]:
+        if url.endswith("/metrics"):
+            if self.metrics is None or not url.startswith(
+                    "http://127.0.0.1:20242/"):
+                return None, "connection"
+            return 200, "# HELP x\n" + "".join(
+                f"cloudflared_tunnel_{k} {v}\n"
+                for k, v in self.metrics.items())
+        if url == sh.GATEWAY_HEALTH:
+            return self.gateway
+        assert url == "https://site.test/v3/health"
+        return self.public
+
+    def restarts(self) -> int:
+        return sum(1 for c in self.calls
+                   if c == ["systemctl", "--user", "restart", "cloudflared"])
 
     def add(self, name: str, state: str, exit_code: int = 0,
             exited_at: int = KILLED_AT, pod: str = "") -> None:
@@ -83,6 +105,10 @@ class FakeHost:
             return 0, cmd[-1]
         if cmd[:2] == ["podman", "exec"]:
             return (0 if self.db_accepts else 2), ""
+        if cmd[:3] == ["systemctl", "--user", "is-active"]:
+            return 0, "active\n"
+        if cmd[:3] == ["systemctl", "--user", "restart"]:
+            return 0, ""
         raise AssertionError(f"unexpected command: {cmd}")
 
     def read(self, path: str) -> Optional[str]:
@@ -99,7 +125,13 @@ def _pass(host: FakeHost, tmp_path: pathlib.Path, now: int = NOW) -> str:
     host.clock = now
     return sh.run_pass(tmp_path, run=host.run, read=host.read, now=now,
                        sleep=lambda _s: None,
-                       alive=lambda pid: pid not in host.dead_pids)
+                       alive=lambda pid: pid not in host.dead_pids,
+                       fetch=host.fetch, public_url="https://site.test")
+
+
+def _tunnel(tmp_path: pathlib.Path) -> List[dict]:
+    path = tmp_path / "tunnel.jsonl"
+    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
 
 
 def _log(tmp_path: pathlib.Path) -> List[dict]:
@@ -291,7 +323,8 @@ def test_containers_of_other_pods_are_never_stopped(tmp_path: pathlib.Path) -> N
         return real_run(cmd)
 
     result = sh.run_pass(tmp_path, run=run, read=host.read, now=NOW,
-                         sleep=lambda _s: None, alive=lambda _pid: True)
+                         sleep=lambda _s: None, alive=lambda _pid: True,
+                         fetch=host.fetch, public_url="https://site.test")
 
     assert result == "healed"
     assert host.stopped() == []
@@ -333,3 +366,78 @@ def test_a_container_podman_still_calls_running_is_noticed(
 
     assert _pass(host, tmp_path, NOW + sh.GRACE_S) == "healed"
     assert host.started() == ["stf-v3-frontend"]
+
+
+def test_every_pass_records_the_tunnel(tmp_path: pathlib.Path) -> None:
+    """2026-12-02: nothing recorded where requests were lost.  Each pass
+    now writes the unit state, the counters with their change since the
+    last pass, and the answers of the local gateway and the public
+    address; a healthy tunnel is never restarted."""
+    host = FakeHost()
+
+    _pass(host, tmp_path)
+    host.metrics = {"ha_connections": 4, "total_requests": 130,
+                    "request_errors": 2}
+    result = _pass(host, tmp_path, NOW + 120)
+
+    first, second = _tunnel(tmp_path)
+    assert result == "ok" and host.restarts() == 0 and _log(tmp_path) == []
+    assert first["unit"] == "active" and first["connections"] == 4
+    assert first["gateway"] == "ok" and first["public"] == "ok"
+    assert "requests_delta" not in first
+    assert second["requests_delta"] == 30 and second["errors_delta"] == 2
+    assert "tunnel: unit=active gateway=ok public=ok" in sh.status(tmp_path)
+
+
+def test_a_stuck_tunnel_is_restarted_once_an_hour(
+        tmp_path: pathlib.Path) -> None:
+    """The public address fails while the local gateway is fine: after
+    three passes in a row cloudflared is restarted, and not again within
+    the hour; recovery is written down."""
+    host = FakeHost()
+    host.public = (None, "timeout")
+
+    for i in range(5):
+        _pass(host, tmp_path, NOW + 120 * i)
+    assert host.restarts() == 1
+    assert "PUBLIC ADDRESS FAILING for 5 passes" in sh.status(tmp_path)
+    host.public = (200, "{}")
+    _pass(host, tmp_path, NOW + 600)
+
+    actions = [a["action"] for a in _log(tmp_path)]
+    assert actions == ["public_unreachable", "tunnel_restarted", "public_back"]
+    assert _log(tmp_path)[0]["how"] == "timeout"
+    assert [r.get("restarted") for r in _tunnel(tmp_path)][2] is True
+
+
+def test_the_tunnel_is_left_alone_when_the_cause_is_local_or_paused(
+        tmp_path: pathlib.Path) -> None:
+    """A dead local gateway is not the tunnel's fault, and a paused script
+    only records: neither restarts cloudflared."""
+    host = FakeHost()
+    host.public, host.gateway = (502, ""), (None, "connection")
+    for i in range(4):
+        _pass(host, tmp_path, NOW + 120 * i)
+    assert host.restarts() == 0
+    assert _tunnel(tmp_path)[-1]["public"] == "http_502"
+
+    host.gateway = (200, "ok")
+    sh.pause(tmp_path, "maintenance", now=NOW + 500)
+    assert _pass(host, tmp_path, NOW + 600) == "paused"
+    assert host.restarts() == 0 and len(_tunnel(tmp_path)) == 5
+
+
+def test_missing_metrics_and_a_long_log_are_handled(
+        tmp_path: pathlib.Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """When cloudflared's counters cannot be read the line simply has
+    none, and the log keeps only its newest lines."""
+    monkeypatch.setattr(sh, "TUNNEL_LOG_KEEP", 3)
+    host = FakeHost()
+    host.metrics = None
+
+    for i in range(8):
+        _pass(host, tmp_path, NOW + 120 * i)
+
+    rows = _tunnel(tmp_path)
+    assert "connections" not in rows[-1] and rows[-1]["public"] == "ok"
+    assert 3 <= len(rows) <= 6

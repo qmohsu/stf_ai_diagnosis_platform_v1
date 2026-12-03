@@ -772,6 +772,24 @@ bash stf_v3/ops/install_selfheal.sh [--check]                      # 安装 / �
 - **要故意让受管容器以非 0 退出码停着**（`podman kill`、回滚演练）之前先 `pause`，做完 `resume`。
 - 它不做的事：不重建容器、不跑迁移、不补备份、不启动 vLLM；服务器整机重启后的启动顺序仍按 §4.1 手动执行。
 
+### 12.2.1 隧道记录与卡死重启（2026-12-02 两次告警后新增）
+
+2026-12-02 晚上公网两次打不开登录页（各约半小时，issue #300、#301），但 6 个容器全程健康、网关没有收到那些请求、`cloudflared` 也没有写任何日志：只知道请求丢在「外网 → 服务器」这一段，分不清是 GitHub → Cloudflare 还是 Cloudflare → 隧道。自动拉起脚本现在每一轮（2 分钟）顺带做两件事：
+
+- **记一行到 `~/stf_v3_status/tunnel.jsonl`**（留一周，约 5000 行）：`unit`（`cloudflared` 服务状态）、`connections`（隧道连接数，正常是 4）、`requests_delta` / `errors_delta`（这 2 分钟隧道收到的请求数 / 出错数，取自 `cloudflared` 本机的计数页 `127.0.0.1:20241–20245/metrics`）、`gateway`（本机网关 `127.0.0.1:8080/health`）、`public`（**从服务器自己访问正式网址** `/v3/health`：`ok`、`http_<码>`，或 `timeout` / `dns` / `tls` / `connection`）。
+- **隧道卡死时重启它**：正式网址连续 3 轮（约 6 分钟）不通、而本机网关正常，就 `systemctl --user restart cloudflared`；每小时最多一次，暂停期间不重启。动作记在 `selfheal.jsonl`（`public_unreachable` → `tunnel_restarted` → `public_back`）。本机网关也不通时不重启隧道（原因在本机，归容器规则管）。
+
+再收到「网站无法访问」告警时，对着告警时间看这份记录：
+
+| `tunnel.jsonl` 里那段时间 | 说明 |
+|---|---|
+| `public` 一直 `ok`，`requests_delta` 正常 | 服务器这边到 Cloudflare 是通的，问题在 GitHub 探测机到 Cloudflare 那一段，多半不用处理 |
+| `public` 不通，`gateway` 是 `ok` | Cloudflare ↔ 隧道 / 校园网出口有问题；脚本会自动重启一次隧道，没恢复再看 `journalctl --user -u cloudflared` |
+| `gateway` 不通 | 本机服务的问题，按 §12.2 / §12.4 处理 |
+| `connections` 小于 4 或 `unit` 不是 `active` | 隧道本身没连好：`systemctl --user status cloudflared` |
+
+`selfheal.py status` 第二行是最新一条（`tunnel: unit=… gateway=… public=…`）。`cloudflared` 本身一直由 systemd 看护（`Restart=on-failure`），日志在 `journalctl --user -u cloudflared`（共用服务器的日志只留一两天）。
+
 ### 12.3 外部探测与告警（GitHub `uptime` 工作流，每 15 分钟）
 
 从 GitHub 的机器访问正式网址。它在服务器之外，所以服务器或隧道整个挂掉也能发现。
@@ -785,6 +803,7 @@ bash stf_v3/ops/install_selfheal.sh [--check]                      # 安装 / �
 | 最近一次成功备份不超过 36 小时 | 服务异常 |
 
 - 同一个问题连续 4 次（间隔 30 秒）都在才算数，部署时的短暂中断不会告警。
+- 告警里有**逐次结果**（如「登录页 ✗✗✗✗，后端健康检查 ✗✓✗✗」）和失败方式（20 秒超时 / 域名解析失败 / TLS 握手失败 / 连接失败）。登录页全不通而健康检查有几次通，说明服务多半正常、是外网到服务器这一段时通时断，告警会直接提示去看 §12.2.1 的隧道记录（2026-12-02 新增）。
 - 有问题时保持**一个**打开的 issue（标签 `site-alert`，指派给维护者，GitHub 会发邮件）。情况变了（无法访问 ↔ 服务异常）就改标题并补一条评论；恢复后自动评论并关闭。issue 里只有检测时间和上表的问题描述，不贴健康检查原文。
 - 手动跑一次：仓库 Actions → `uptime` → Run workflow。选 `simulate = down` 是**告警演练**：不访问网站，直接开一个标明「演练」的告警 issue，用来确认邮件能收到；下一次检测（最多 15 分钟后，或再手动跑一次）会自动关闭它。
 - GitHub 的定时任务可能晚几分钟到几十分钟；仓库连续 60 天没有活动时，GitHub 会停用定时工作流，需要到 Actions 页重新启用。

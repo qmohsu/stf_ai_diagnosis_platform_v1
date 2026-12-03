@@ -470,7 +470,13 @@ while memory is short; ≤ 3 starts per container per hour) and re-stops a `stf-
 started as a side effect (its warm-up would fill both GPUs and block vLLM).  Run
 `python3 ~/.local/share/stf_selfheal/selfheal.py status` at the start of server work;
 `… pause --note "<why>"` before deliberately killing a managed container, `… resume`
-after.  Install / check: `bash stf_v3/ops/install_selfheal.sh [--check]`.  GitHub workflow
+after.  Install / check: `bash stf_v3/ops/install_selfheal.sh [--check]`.  Since
+2026-12-02 (alerts #300 / #301: public site timed out while every container was healthy)
+each pass also writes one line to `~/stf_v3_status/tunnel.jsonl` (cloudflared unit state,
+connection / request / error counters, local gateway, the public address as seen from the
+server) and restarts `cloudflared` when the public address fails 3 passes in a row while
+the local gateway is fine (≤ 1 per hour, never while paused); read that file first when a
+`site-alert` says the site is unreachable (runbook §12.2.1).  GitHub workflow
 `uptime` (every 15 min, from outside the server) keeps ONE open issue labelled
 `site-alert` while the site is down or degraded (GPU worker heartbeat, model controller
 silent > 15 min, backup > 36 h) and closes it on recovery: an open `site-alert` issue

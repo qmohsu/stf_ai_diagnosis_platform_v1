@@ -33,9 +33,20 @@ What one pass does:
   side effect and had been stopped on purpose (exit code 0) is stopped
   again straight away.
 
+Tunnel watch (2026-12-02: the public site timed out twice for about half
+an hour while every container was healthy and ``cloudflared`` logged
+nothing, so nobody could tell where the requests were lost).  Every pass
+also writes one line to ``tunnel.jsonl``: the state of the ``cloudflared``
+unit, its connection / request / error counters, whether the local gateway
+answers, and whether the public address answers when called from this
+server.  When the public address fails ``TUNNEL_FAILS`` passes in a row
+while the local gateway is fine, ``cloudflared`` is restarted (at most once
+per ``TUNNEL_RESTART_GAP_S``, never while paused).
+
 The timer runs an installed copy (``stf_v3/ops/install_selfheal.sh``).
 State lives in ``~/stf_v3_status`` (``selfheal.json``, ``selfheal.jsonl``,
-``selfheal.pause``): container names and states only, nothing secret.
+``tunnel.jsonl``, ``selfheal.pause``): container names, states and
+counters only, nothing secret.
 
 Author: Xiangzhu Yan
 """
@@ -46,15 +57,21 @@ import argparse
 import datetime as dt
 import json
 import os
+import socket
+import ssl
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 Runner = Callable[[Sequence[str]], Tuple[int, str]]
 Reader = Callable[[str], Optional[str]]
 Containers = Dict[str, Dict[str, Any]]
+# (url, timeout seconds) -> (status, body), or (None, failure kind).
+Fetcher = Callable[[str, float], Tuple[Optional[int], str]]
 
 # Start order.  Nothing outside this list is ever started.
 MANAGED = (
@@ -75,6 +92,21 @@ MIN_AVAILABLE_KB = 8 * 1024 * 1024
 DB_READY_TRIES = 12
 DB_READY_PAUSE_S = 5
 RECENT_ACTIONS = 15
+
+PUBLIC_URL = "https://stf-diagnosis.dev"
+GATEWAY_HEALTH = "http://127.0.0.1:8080/health"
+TUNNEL_UNIT = "cloudflared"
+# cloudflared serves its counters on the first free port of this range.
+TUNNEL_METRICS_PORTS = (20241, 20242, 20243, 20244, 20245)
+TUNNEL_COUNTERS = {
+    "cloudflared_tunnel_ha_connections": "connections",
+    "cloudflared_tunnel_total_requests": "requests",
+    "cloudflared_tunnel_request_errors": "errors",
+}
+TUNNEL_FAILS = 3
+TUNNEL_RESTART_GAP_S = 3600
+TUNNEL_LOG_KEEP = 5040  # one week of two-minute passes
+USER_AGENT = "Mozilla/5.0 (compatible; stf-selfheal)"
 
 
 class CollectError(Exception):
@@ -103,6 +135,27 @@ def _read(path: str) -> Optional[str]:
             return f.read()
     except OSError:
         return None
+
+
+def _fetch(url: str, timeout: float) -> Tuple[Optional[int], str]:
+    """GETs a URL; (status, body), or (None, how it failed).  Never raises."""
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read(262144).decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, ""
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, (socket.timeout, TimeoutError)):
+            return None, "timeout"
+        if isinstance(reason, socket.gaierror):
+            return None, "dns"
+        if isinstance(reason, ssl.SSLError):
+            return None, "tls"
+        if isinstance(reason, ConnectionError):
+            return None, "connection"
+        return None, "timeout" if "timed out" in str(reason) else "error"
 
 
 def _pid_alive(pid: int) -> bool:
@@ -206,6 +259,116 @@ def due(
     return todo, capped
 
 
+def _answer(status: Optional[int], text: str) -> str:
+    """``ok`` for a 200, else the HTTP code or how the request failed."""
+    if status == 200:
+        return "ok"
+    return f"http_{status}" if status is not None else (text or "error")
+
+
+def tunnel_sample(run: Runner, fetch: Fetcher, public_url: str) -> dict:
+    """Looks at the tunnel from this server (one line of ``tunnel.jsonl``).
+
+    Args:
+        run: Host command runner.
+        fetch: URL fetcher.
+        public_url: Site origin as the outside world calls it.
+
+    Returns:
+        ``unit`` (systemd state of cloudflared), ``connections`` /
+        ``requests`` / ``errors`` (its counters; absent when its metrics
+        page does not answer), ``gateway`` and ``public`` (``ok``, an
+        ``http_<code>`` or the failure kind).
+    """
+    _, out = run(["systemctl", "--user", "is-active", TUNNEL_UNIT])
+    sample: dict = {"unit": out.strip() or "unknown"}
+    for port in TUNNEL_METRICS_PORTS:
+        status, text = fetch(f"http://127.0.0.1:{port}/metrics", 3)
+        if status != 200 or "cloudflared_tunnel_" not in text:
+            continue
+        for line in text.splitlines():
+            name, _, value = line.partition(" ")
+            if name in TUNNEL_COUNTERS:
+                try:
+                    sample[TUNNEL_COUNTERS[name]] = int(float(value))
+                except ValueError:
+                    continue
+        break
+    sample["gateway"] = _answer(*fetch(GATEWAY_HEALTH, 5))
+    sample["public"] = _answer(*fetch(public_url + "/v3/health", 15))
+    return sample
+
+
+def _trim(path: Path, keep: int) -> None:
+    """Keeps the newest ``keep`` lines once the file holds twice as many."""
+    try:
+        rows = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    if len(rows) <= 2 * keep:
+        return
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text("\n".join(rows[-keep:]) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def watch_tunnel(
+    state_dir: Path,
+    before: dict,
+    run: Runner,
+    fetch: Fetcher,
+    now: int,
+    paused: bool,
+    public_url: str,
+) -> Tuple[dict, List[dict]]:
+    """Records one tunnel sample and restarts cloudflared when it is stuck.
+
+    Args:
+        state_dir: Directory holding the state files.
+        before: The ``tunnel`` state of the previous pass.
+        run: Host command runner.
+        fetch: URL fetcher.
+        now: Current epoch seconds.
+        paused: True while the maintainer paused the script.
+        public_url: Site origin as the outside world calls it.
+
+    Returns:
+        (new ``tunnel`` state, actions for ``selfheal.jsonl``).
+    """
+    sample = tunnel_sample(run, fetch, public_url)
+    row = {"at": _now_iso(now), **sample}
+    for key in ("requests", "errors"):
+        old, new = before.get(key), sample.get(key)
+        if isinstance(old, int) and isinstance(new, int) and new >= old:
+            row[key + "_delta"] = new - old
+    down = sample["public"] != "ok"
+    fails = int(before.get("public_fails") or 0) + 1 if down else 0
+    restarted_at = int(before.get("restarted_at") or 0)
+    actions: List[dict] = []
+
+    def act(action: str, **fields: object) -> None:
+        actions.append({"at": _now_iso(now), "action": action, **fields})
+
+    if fails == TUNNEL_FAILS:
+        act("public_unreachable", how=sample["public"],
+            gateway=sample["gateway"], unit=sample["unit"],
+            connections=sample.get("connections"))
+    if not down and int(before.get("public_fails") or 0) >= TUNNEL_FAILS:
+        act("public_back", after_passes=before.get("public_fails"))
+    if (fails >= TUNNEL_FAILS and sample["gateway"] == "ok" and not paused
+            and now - restarted_at >= TUNNEL_RESTART_GAP_S):
+        rc, _ = run(["systemctl", "--user", "restart", TUNNEL_UNIT])
+        restarted_at = now
+        row["restarted"] = rc == 0
+        act("tunnel_restarted" if rc == 0 else "tunnel_restart_failed",
+            how=sample["public"], failed_passes=fails)
+    path = state_dir / "tunnel.jsonl"
+    _append(path, row)
+    _trim(path, TUNNEL_LOG_KEEP)
+    return {**row, "public_fails": fails, "restarted_at": restarted_at}, actions
+
+
 def _db_ready(run: Runner, sleep: Callable[[float], None], tries: int) -> bool:
     """Waits until Postgres accepts connections (``tries`` checks)."""
     for i in range(tries):
@@ -252,6 +415,8 @@ def run_pass(
     now: Optional[int] = None,
     sleep: Callable[[float], None] = time.sleep,
     alive: Callable[[int], bool] = _pid_alive,
+    fetch: Fetcher = _fetch,
+    public_url: str = PUBLIC_URL,
 ) -> str:
     """Runs one self-heal pass.
 
@@ -262,6 +427,8 @@ def run_pass(
         now: Current epoch seconds (tests pass a fixed value).
         sleep: Sleep function (tests pass a no-op).
         alive: Says whether a host pid exists (scripted in tests).
+        fetch: URL fetcher for the tunnel watch (scripted in tests).
+        public_url: Site origin as the outside world calls it.
 
     Returns:
         The pass result: ``ok``, ``paused``, ``podman_unavailable``,
@@ -286,13 +453,18 @@ def run_pass(
             act(result, detail=detail)
         if result == "ok" and state.get("result") not in (None, "ok"):
             act("back_to_normal", was=state.get("result"))
-        for a in actions:
+        for a in actions + tunnel_actions:
             _append(log_path, a)
         _write_json(state_path, {"at": _now_iso(now), "result": result,
-                                 "detail": detail, "starts": starts})
+                                 "detail": detail, "starts": starts,
+                                 "tunnel": tunnel})
         return result
 
-    if (state_dir / "selfheal.pause").exists():
+    paused = (state_dir / "selfheal.pause").exists()
+    tunnel, tunnel_actions = watch_tunnel(
+        state_dir, state.get("tunnel") or {}, run, fetch, now, paused,
+        public_url)
+    if paused:
         return finish("paused")
     try:
         containers = list_containers(run)
@@ -393,6 +565,15 @@ def status(state_dir: Path) -> str:
         detail = f" ({state['detail']})" if state.get("detail") else ""
         lines.append(
             f"last pass {state.get('at')}: {state.get('result')}{detail}")
+    t = state.get("tunnel") or {}
+    if t:
+        counters = " ".join(
+            f"{k}={t[k]}" for k in ("connections", "requests_delta",
+                                    "errors_delta") if k in t)
+        stuck = (f"  PUBLIC ADDRESS FAILING for {t['public_fails']} passes"
+                 if t.get("public_fails") else "")
+        lines.append(f"tunnel: unit={t.get('unit')} gateway={t.get('gateway')}"
+                     f" public={t.get('public')} {counters}".rstrip() + stuck)
     paused = _load(state_dir / "selfheal.pause")
     if (state_dir / "selfheal.pause").exists():
         lines.append(f"PAUSED since {paused.get('at', '?')}: "
@@ -426,7 +607,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     state_dir = Path(os.environ.get("STF_SELFHEAL_DIR")
                      or Path.home() / "stf_v3_status")
     if args.cmd == "run":
-        print(run_pass(state_dir))
+        print(run_pass(state_dir, public_url=(
+            os.environ.get("STF_PUBLIC_URL") or PUBLIC_URL).rstrip("/")))
     elif args.cmd == "status":
         print(status(state_dir))
     elif args.cmd == "pause":

@@ -11,7 +11,11 @@ maintainer.  The workflow closes the issue when the probe is clean again.
         --body-file alert.md [--fail-on-problem]
 
 A problem is reported only when every attempt saw it, so a deploy or a
-short blip does not raise an alert.  What is checked:
+short blip does not raise an alert.  The alert also lists every attempt
+(2026-12-02: the login page timed out four times while the health check
+got through once, which pointed at the path to the server, not at the
+server) and says how a request failed (timeout, DNS, TLS, connection).
+What is checked:
 
 * ``site``: the login page answers 200 (frontend + gateway + tunnel).
 * ``api``: ``/v3/health`` answers 200 with ``status`` and ``db`` ok.
@@ -34,14 +38,18 @@ import argparse
 import datetime as dt
 import json
 import os
+import socket
+import ssl
 import sys
 import time
 import urllib.error
 import urllib.request
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-Fetched = Tuple[Optional[int], Optional[bytes]]
+# (status, body) or, when nothing answered, (None, None, failure kind).
+Fetched = Sequence[object]
 Fetcher = Callable[[str], Fetched]
+Trace = List[Dict[str, bool]]
 
 USER_AGENT = "Mozilla/5.0 (compatible; stf-uptime-probe)"
 CONTROLLER_STALE_S = 900
@@ -49,23 +57,52 @@ DOWN_KEYS = ("site", "api")
 HKT = dt.timezone(dt.timedelta(hours=8))
 TITLE_DOWN = "【自动告警】线上网站无法访问"
 TITLE_DEGRADED = "【自动告警】线上服务异常"
+NO_ANSWER = {
+    "timeout": "没有响应（20 秒超时）",
+    "dns": "域名解析失败",
+    "tls": "TLS 握手失败",
+    "connection": "连接失败（被拒绝或被重置）",
+}
+PATH_HINT = (
+    "后端健康检查有几次是通的：服务器上的服务多半正常，更像是外网到服务器"
+    "这一段（Cloudflare 或校园网出口）时通时断。到服务器上看 "
+    "`selfheal.py status` 的 tunnel 一行和 `~/stf_v3_status/tunnel.jsonl`"
+    "（每 2 分钟一条：隧道连接数、请求数、从服务器访问公网地址的结果）。")
 DRILL = "【演练】模拟网站无法访问：手动触发，用来验证告警通道，下一次检测会自动关闭"
 
 
+def failure_kind(exc: BaseException) -> str:
+    """Names how a request failed: timeout, dns, tls, connection or ''."""
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, (socket.timeout, TimeoutError)):
+        return "timeout"
+    if isinstance(reason, socket.gaierror):
+        return "dns"
+    if isinstance(reason, ssl.SSLError):
+        return "tls"
+    if isinstance(reason, ConnectionError):
+        return "connection"
+    return "timeout" if "timed out" in str(reason) else ""
+
+
 def fetch(url: str) -> Fetched:
-    """GETs a URL; (status, body), or (None, None) when nothing answered."""
+    """GETs a URL; (status, body), or (None, None, kind) on no answer."""
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as exc:
         return exc.code, None
-    except (urllib.error.URLError, OSError, ValueError):
-        return None, None
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return None, None, failure_kind(exc)
 
 
-def _http(status: Optional[int]) -> str:
-    return "没有响应（超时或连接失败）" if status is None else f"HTTP {status}"
+def _http(answer: Fetched) -> str:
+    """Words one answer: the HTTP code, or how the request failed."""
+    if answer[0] is not None:
+        return f"HTTP {answer[0]}"
+    kind = str(answer[2]) if len(answer) > 2 else ""
+    return NO_ANSWER.get(kind, "没有响应（超时或连接失败）")
 
 
 def evaluate(login: Fetched, health: Fetched) -> Dict[str, str]:
@@ -80,16 +117,16 @@ def evaluate(login: Fetched, health: Fetched) -> Dict[str, str]:
     """
     problems: Dict[str, str] = {}
     if login[0] != 200:
-        problems["site"] = f"网站打不开：登录页{_http(login[0])}"
+        problems["site"] = f"网站打不开：登录页{_http(login)}"
     doc: Optional[dict] = None
     if health[0] == 200 and health[1]:
         try:
-            parsed = json.loads(health[1])
-        except ValueError:
+            parsed = json.loads(health[1])  # type: ignore[arg-type]
+        except (ValueError, TypeError):
             parsed = None
         doc = parsed if isinstance(parsed, dict) else None
     if doc is None or doc.get("status") != "ok" or doc.get("db") != "ok":
-        problems["api"] = f"后端健康检查失败：{_http(health[0])}"
+        problems["api"] = f"后端健康检查失败：{_http(health)}"
         return problems
     worker = doc.get("gpu_worker") or {}
     if worker.get("alive") is not True:
@@ -111,6 +148,7 @@ def probe(
     attempts: int = 4,
     pause_s: float = 30,
     sleep: Callable[[float], None] = time.sleep,
+    trace: Optional[Trace] = None,
 ) -> Dict[str, str]:
     """Probes several times; keeps the problems every attempt saw.
 
@@ -120,6 +158,9 @@ def probe(
         attempts: Number of attempts.
         pause_s: Seconds between attempts.
         sleep: Sleep function (tests pass a no-op).
+        trace: When given, receives one entry per attempt saying whether
+            the login page (``site``) and the health check (``api``)
+            answered.
 
     Returns:
         Problem key -> sentence from the last attempt; empty when any
@@ -129,6 +170,8 @@ def probe(
     for i in range(attempts):
         found = evaluate(fetcher(base_url + "/login"),
                          fetcher(base_url + "/v3/health"))
+        if trace is not None:
+            trace.append({k: k not in found for k in DOWN_KEYS})
         if lasting is None:
             lasting = found
         else:
@@ -159,6 +202,7 @@ def alert_body(
     attempts: int,
     now: Optional[dt.datetime] = None,
     runbook_url: str = "",
+    trace: Optional[Trace] = None,
 ) -> str:
     """Words the issue body (or the follow-up comment) in Chinese."""
     now = now or dt.datetime.now(dt.timezone.utc)
@@ -174,6 +218,13 @@ def alert_body(
         "",
     ]
     lines += [f"- {problems[k]}" for k in sorted(problems)]
+    if trace:
+        marks = {k: "".join("✓" if t.get(k) else "✗" for t in trace)
+                 for k in DOWN_KEYS}
+        lines += ["", f"逐次结果（✓ 通 / ✗ 不通）：登录页 {marks['site']}，"
+                      f"后端健康检查 {marks['api']}"]
+        if "site" in problems and any(t.get("api") for t in trace):
+            lines += ["", PATH_HINT]
     lines += [
         "",
         "**怎么处理**：先在服务器上看自动恢复做了什么"
@@ -198,10 +249,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                    help="down: report a drill problem without probing")
     args = p.parse_args(argv)
     base = args.base_url.rstrip("/")
+    trace: Trace = []
     if args.simulate == "down":
         problems = {"site": DRILL}
     else:
-        problems = probe(base, attempts=args.attempts, pause_s=args.pause)
+        problems = probe(base, attempts=args.attempts, pause_s=args.pause,
+                         trace=trace)
     state = state_of(problems)
     print(f"state={state}")
     for key in sorted(problems):
@@ -210,7 +263,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         link = f"（{args.runbook_url}）" if args.runbook_url else ""
         with open(args.body_file, "w", encoding="utf-8") as f:
             f.write(alert_body(problems, base, args.attempts,
-                               runbook_url=link))
+                               runbook_url=link, trace=trace))
     out = os.environ.get("GITHUB_OUTPUT")
     if out:
         with open(out, "a", encoding="utf-8") as f:
